@@ -1,0 +1,351 @@
+From bcc537d39bae1768d87381ccd236f667c24b798f Mon Sep 17 00:00:00 2001
+From: Michael Collard <mcollard@gmail.com>
+Date: Mon, 9 Mar 2026 11:46:33 -0500
+Subject: [PATCH] cut: negative field indices (-1=last, -2=second-to-last)
+
+- Parse '-N' in field mode as Nth field from end of line
+- '-1' selects last field, '-2' second-to-last, etc.
+- Mixed positive and negative indices supported (e.g. '2,-1')
+- Added cut_fields_buffered and cut_fields_with_neg functions
+- Updated -f/--fields help text to document negative values
+- Added Michael Collard to AUTHORS
+
+Test: pwd | cut -d '/' -f -1 => last path component
+---
+ src/cut.c        | 147 ++++++++++++++++++++++++++++++++++++++++++++++-
+ src/set-fields.c |  76 +++++++++++++++++-------
+ src/set-fields.h |  14 +++++
+ 3 files changed, 213 insertions(+), 24 deletions(-)
+
+diff --git a/src/cut.c b/src/cut.c
+index a782788a1..3911acdde 100644
+--- a/src/cut.c
++++ b/src/cut.c
+@@ -41,7 +41,8 @@
+ #define AUTHORS \
+   proper_name ("David M. Ihnat"), \
+   proper_name ("David MacKenzie"), \
+-  proper_name ("Jim Meyering")
++  proper_name ("Jim Meyering"), \
++  proper_name ("Michael Collard")
+ 
+ #define FATAL_ERROR(Message)						\
+   do									\
+@@ -154,7 +155,8 @@ Print selected parts of lines from each FILE to standard output.\n\
+       oputs (_("\
+   -f, --fields=LIST\n\
+          select only these fields;  also print any line that contains\n\
+-         no delimiter character, unless the -s option is specified\n\
++         no delimiter character, unless the -s option is specified,\n\
++         allows negative values\n\
+ "));
+       oputs (_("\
+   -n\n\
+@@ -192,6 +194,7 @@ Each range is one of:\n\
+   N-    from N'th byte, character or field, to end of line\n\
+   N-M   from N'th to M'th (included) byte, character or field\n\
+   -M    from first to M'th (included) byte, character or field\n\
++  -N    (fields only) N'th field from the end; -1 is last field\n\
+ "), stdout);
+       emit_ancillary_info (PROGRAM_NAME);
+     }
+@@ -448,6 +451,143 @@ cut_fields (FILE *stream)
+     }
+ }
+ 
++/* Output fields from an already-split line.
++   FIELDS is an array of NUL-terminated strings (one per field).
++   N_FIELDS is the number of fields.
++   Handles both positive (frp) and negative (neg_frp) field ranges.  */
++
++static void
++cut_fields_buffered ( char **fields, uintmax_t n_fields )
++{
++  bool found_any = false;
++
++  for (uintmax_t fi = 0; fi < n_fields; fi++)
++    {
++      uintmax_t fnum = fi + 1;  /* 1-based field number */
++      bool sel = false;
++
++      /* Check positive ranges (skip sentinel: iterate n_frp - 1 entries) */
++      for (idx_t ri = 0; ri < n_frp - 1 && !sel; ri++)
++        {
++          if (frp[ri].lo <= fnum && fnum <= frp[ri].hi)
++            sel = true;
++        }
++
++      /* Check negative ranges */
++      for (idx_t ri = 0; ri < n_neg_frp && !sel; ri++)
++        {
++          intmax_t lo = neg_frp[ri].lo;  /* e.g. -3 */
++          intmax_t hi = neg_frp[ri].hi;  /* e.g. -1 */
++          intmax_t abs_lo = (intmax_t)n_fields + 1 + lo;
++          intmax_t abs_hi = (intmax_t)n_fields + 1 + hi;
++          if (abs_lo < 1) abs_lo = 1;
++          if (abs_hi > (intmax_t)n_fields) abs_hi = (intmax_t)n_fields;
++          if (abs_lo <= (intmax_t)fnum && (intmax_t)fnum <= abs_hi)
++            sel = true;
++        }
++
++      if (complement)
++        sel = !sel;
++
++      if (sel)
++        {
++          if (found_any)
++            {
++              if (fwrite ( output_delimiter_string, sizeof (char),
++                           output_delimiter_length, stdout )
++                  != output_delimiter_length)
++                write_error ();
++            }
++          found_any = true;
++          size_t len = strlen ( fields[fi] );
++          if (len && fwrite ( fields[fi], sizeof (char), len, stdout ) != len)
++            write_error ();
++        }
++    }
++
++  if (found_any)
++    {
++      if (putchar ( line_delim ) < 0)
++        write_error ();
++    }
++}
++
++/* Read from stream STREAM, printing selected fields; supports negative
++   field indices (requires buffering each line to count total fields).  */
++
++static void
++cut_fields_with_neg ( FILE *stream )
++{
++  char *linebuf = NULL;
++  size_t linebuf_size = 0;
++  ssize_t line_len;
++
++  while (( line_len = getndelim2 ( &linebuf, &linebuf_size, 0,
++                                    GETNLINE_NO_LIMIT,
++                                    line_delim, line_delim, stream ) ) > 0)
++    {
++      /* Strip trailing line delimiter if present */
++      size_t len = (size_t)line_len;
++      if (len > 0 && (unsigned char)linebuf[len - 1] == line_delim)
++        len--;
++
++      /* Check whether the line contains the field delimiter */
++      bool has_delim = false;
++      for (size_t i = 0; i < len; i++)
++        {
++          if ((unsigned char)linebuf[i] == delim)
++            {
++              has_delim = true;
++              break;
++            }
++        }
++
++      if (!has_delim)
++        {
++          /* No delimiter: print as-is (or suppress with -s) */
++          if (!suppress_non_delimited)
++            {
++              if (fwrite ( linebuf, sizeof (char), len, stdout ) != len)
++                write_error ();
++              if (putchar ( line_delim ) < 0)
++                write_error ();
++            }
++          continue;
++        }
++
++      /* Count fields */
++      uintmax_t n_fields = 1;
++      for (size_t i = 0; i < len; i++)
++        if ((unsigned char)linebuf[i] == delim)
++          n_fields++;
++
++      /* Copy line content so we can NUL-terminate each field in-place */
++      char *buf = xmalloc ( len + 1 );
++      memcpy ( buf, linebuf, len );
++      buf[len] = '\0';
++
++      char **fields = xmalloc ( n_fields * sizeof (char *) );
++      uintmax_t fi = 0;
++      fields[fi++] = buf;
++      for (size_t i = 0; i < len; i++)
++        {
++          if ((unsigned char)buf[i] == delim)
++            {
++              buf[i] = '\0';
++              if (fi < n_fields)
++                fields[fi++] = buf + i + 1;
++            }
++        }
++
++      cut_fields_buffered ( fields, n_fields );
++
++      free ( buf );
++      free ( fields );
++    }
++
++  free ( linebuf );
++}
++
+ /* Process file FILE to standard output, using CUT_STREAM.
+    Return true if successful.  */
+ 
+@@ -592,7 +732,8 @@ main (int argc, char **argv)
+       output_delimiter_length = 1;
+     }
+ 
+-  void (*cut_stream) (FILE *) = byte_mode ? cut_bytes : cut_fields;
++  void (*cut_stream) (FILE *) = byte_mode ? cut_bytes
++                              : (n_neg_frp > 0 ? cut_fields_with_neg : cut_fields);
+   if (optind == argc)
+     ok = cut_file ("-", cut_stream);
+   else
+diff --git a/src/set-fields.c b/src/set-fields.c
+index 5b3264d35..81faa99ff 100644
+--- a/src/set-fields.c
++++ b/src/set-fields.c
+@@ -32,6 +32,15 @@ idx_t n_frp;
+ /* Number of `struct field_range_pair's allocated. */
+ static idx_t n_frp_allocated;
+ 
++/* Array of negative field range pairs (offset from end of line). */
++struct neg_field_range_pair *neg_frp;
++
++/* Number of negative field range pairs. */
++idx_t n_neg_frp;
++
++/* Number of `struct neg_field_range_pair's allocated. */
++static idx_t n_neg_frp_allocated;
++
+ #define FATAL_ERROR(Message)                                            \
+   do                                                                    \
+     {                                                                   \
+@@ -54,6 +63,18 @@ add_range_pair (uintmax_t lo, uintmax_t hi)
+ }
+ 
+ 
++/* Append LO, HI to the list of negative range pairs, allocating additional
++   space if necessary.  Update global variable N_NEG_FRP.  */
++static void
++add_neg_range_pair ( intmax_t lo, intmax_t hi )
++{
++  if (n_neg_frp == n_neg_frp_allocated)
++    neg_frp = xpalloc ( neg_frp, &n_neg_frp_allocated, 1, -1, sizeof *neg_frp );
++  neg_frp[n_neg_frp].lo = lo;
++  neg_frp[n_neg_frp].hi = hi;
++  ++n_neg_frp;
++}
++
+ /* Comparison function for qsort to order the list of
+    struct field_range_pairs.  */
+ static int
+@@ -203,11 +224,21 @@ set_fields (char const *fieldstr, unsigned int options)
+                 }
+               else
+                 {
+-                  /* 'm-n' or '-n' (1-n). */
+-                  if (value < initial)
+-                    FATAL_ERROR (_("invalid decreasing range"));
+-
+-                  add_range_pair (initial, value);
++                  if (!lhs_specified && !(options & SETFLD_ERRMSG_USE_POS))
++                    {
++                      /* '-n' in field mode: negative index, Nth field from end */
++                      add_neg_range_pair ( -(intmax_t)value, -(intmax_t)value );
++                    }
++                  else
++                    {
++                      /* 'm-n' or '-n' (1-n) in byte/char mode */
++                      if (value < initial)
++                        FATAL_ERROR ((options & SETFLD_ERRMSG_USE_POS)
++                                     ? _("invalid byte or character range")
++                                     : _("invalid decreasing range"));
++
++                      add_range_pair (initial, value);
++                    }
+                 }
+               value = 0;
+             }
+@@ -272,32 +303,35 @@ set_fields (char const *fieldstr, unsigned int options)
+         }
+     }
+ 
+-  if (!n_frp)
++  if (!n_frp && !n_neg_frp)
+     FATAL_ERROR ((options&SETFLD_ERRMSG_USE_POS)
+                  ? _("missing list of byte/character positions")
+                  : _("missing list of fields"));
+ 
+-  qsort (frp, n_frp, sizeof (frp[0]), compare_ranges);
+-
+-  /* Merge range pairs (e.g. `2-5,3-4' becomes `2-5'). */
+-  for (idx_t i = 0; i < n_frp; ++i)
++  if (n_frp > 0)
+     {
+-      for (idx_t j = i + 1; j < n_frp; ++j)
++      qsort (frp, n_frp, sizeof (frp[0]), compare_ranges);
++
++      /* Merge range pairs (e.g. `2-5,3-4' becomes `2-5'). */
++      for (idx_t i = 0; i < n_frp; ++i)
+         {
+-          if (frp[j].lo <= frp[i].hi)
++          for (idx_t j = i + 1; j < n_frp; ++j)
+             {
+-              frp[i].hi = MAX (frp[j].hi, frp[i].hi);
+-              memmove (frp + j, frp + j + 1, (n_frp - j - 1) * sizeof *frp);
+-              n_frp--;
+-              j--;
++              if (frp[j].lo <= frp[i].hi)
++                {
++                  frp[i].hi = MAX (frp[j].hi, frp[i].hi);
++                  memmove (frp + j, frp + j + 1, (n_frp - j - 1) * sizeof *frp);
++                  n_frp--;
++                  j--;
++                }
++              else
++                break;
+             }
+-          else
+-            break;
+         }
+-    }
+ 
+-  if (options & SETFLD_COMPLEMENT)
+-    complement_rp ();
++      if (options & SETFLD_COMPLEMENT)
++        complement_rp ();
++    }
+ 
+   /* After merging, reallocate RP so we release memory to the system.
+      Also add a sentinel at the end of RP, to avoid out of bounds access
+diff --git a/src/set-fields.h b/src/set-fields.h
+index 7a9967a5f..38e7bcae2 100644
+--- a/src/set-fields.h
++++ b/src/set-fields.h
+@@ -29,6 +29,20 @@ extern struct field_range_pair *frp;
+ /* Number of finite ranges specified by the user. */
+ extern idx_t n_frp;
+ 
++/* Negative field range pair (offset from end of line).
++   lo and hi are negative integers: -1 is last field, -2 is second to last. */
++struct neg_field_range_pair
++  {
++    intmax_t lo;
++    intmax_t hi;
++  };
++
++/* Array of negative field range pairs. */
++extern struct neg_field_range_pair *neg_frp;
++
++/* Number of negative field range pairs. */
++extern idx_t n_neg_frp;
++
+ /* field list parsing options */
+ enum
+ {
+-- 
+2.53.0
+
